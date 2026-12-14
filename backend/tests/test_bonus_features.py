@@ -1,22 +1,20 @@
 import io
 import uuid
+from datetime import date, timedelta
 
 import openpyxl
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.core.security import create_access_token
 from app.database.session import SessionLocal
 from app.models.employee import Employee
-from app.models.enums import UserRole
+from app.models.maintenance import MaintenanceRequest
 from app.models.user import User
 
 
-def _admin_headers() -> dict:
-    with SessionLocal() as db:
-        admin = db.scalar(select(User).where(User.role == UserRole.ADMIN))
-        assert admin is not None
-        return {"Authorization": f"Bearer {create_access_token(admin.id)}"}
+def _admin_headers(client: TestClient, helpers) -> dict:
+    admin = helpers.make_user(role="admin")
+    return helpers.login_headers(admin, client)
 
 def test_room_qr_generation_and_permissions(client: TestClient, helpers):
     chain = helpers.make_property_chain(bed_count=1)
@@ -72,8 +70,16 @@ def test_room_qr_generation_and_permissions(client: TestClient, helpers):
     assert client.get(f"/api/v1/room-qr/{uuid.uuid4()}", headers=res_headers).status_code == 404
 
     # Resident sees only their own allocated room in /my-room, and complaints show up for admin/manager
-    emp = helpers.make_employee(user_id=resident.id)
-    helpers.make_allocation(employee_id=emp.id, bed_id=chain["beds"][0].id, status="active")
+    emp = helpers.make_employee()
+    helpers.link_employee_user(emp["id"], resident["id"])
+    helpers.make_allocation(
+        employee_id=emp["id"],
+        bed_id=chain["bed_ids"][0],
+        start_date=date.today() - timedelta(days=1),
+        end_date=None,
+        status="active",
+        checked_in=True,
+    )
     my_qr = client.get("/api/v1/room-qr/my-room", headers=res_headers)
     assert my_qr.status_code == 200
     assert [r["room_id"] for r in my_qr.json()] == [str(chain["room_id"])]
@@ -84,15 +90,27 @@ def test_room_qr_generation_and_permissions(client: TestClient, helpers):
         json={"room_id": str(chain["room_id"]), "title": "Leaking tap", "description": "Bathroom tap drips", "priority": "high"},
     )
     assert created.status_code == 201
-    mgr_list = client.get("/api/v1/maintenance", headers=mgr_headers)
-    assert mgr_list.status_code == 200
-    match = next(item for item in mgr_list.json() if item["id"] == created.json()["id"])
-    assert match["reporter_name"] == resident.full_name
-    assert match["reporter_email"] == resident.email
+    created_id = created.json()["id"]
+    try:
+        mgr_list = client.get("/api/v1/maintenance", headers=mgr_headers)
+        assert mgr_list.status_code == 200
+        match = next(item for item in mgr_list.json() if item["id"] == created_id)
+        with SessionLocal() as db:
+            resident_user = db.get(User, resident["id"])
+            assert resident_user is not None
+            expected_name = resident_user.full_name
+        assert match["reporter_name"] == expected_name
+        assert match["reporter_email"] == resident["email"]
+    finally:
+        with SessionLocal() as db:
+            req = db.get(MaintenanceRequest, uuid.UUID(created_id))
+            if req is not None:
+                db.delete(req)
+                db.commit()
 
 
 def test_excel_bulk_import_template_dry_run_and_commit(client: TestClient, helpers):
-    admin_headers = _admin_headers()
+    admin_headers = _admin_headers(client, helpers)
     manager = helpers.make_user(role="accommodation_manager")
     mgr_headers = helpers.login_headers(manager, client)
 
