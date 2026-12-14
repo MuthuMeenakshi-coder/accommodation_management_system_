@@ -31,6 +31,8 @@ class MaintenanceResponse(APIBaseSchema):
     id: uuid.UUID
     room_id: uuid.UUID
     reported_by: uuid.UUID
+    reporter_name: str | None = None
+    reporter_email: str | None = None
     assigned_to: uuid.UUID | None
     title: str
     description: str

@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from app.schemas.base import APIBaseSchema
 from app.schemas.enums import BedStatus
@@ -19,6 +19,13 @@ class BedCreate(APIBaseSchema):
     )
     status: BedStatus = BedStatus.AVAILABLE
 
+    @field_validator("bed_number")
+    @classmethod
+    def validate_bed_number(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Bed number cannot be empty.")
+        return value.strip()
+
 
 class BedUpdate(APIBaseSchema):
     bed_number: str | None = Field(default=None, min_length=1, max_length=30)
@@ -29,6 +36,15 @@ class BedUpdate(APIBaseSchema):
         decimal_places=2,
     )
     status: BedStatus | None = None
+
+    @field_validator("bed_number")
+    @classmethod
+    def validate_bed_number(cls, value: str | None) -> str | None:
+        if value is not None:
+            if not value.strip():
+                raise ValueError("Bed number cannot be empty.")
+            return value.strip()
+        return value
 
 
 class BedResponse(APIBaseSchema):

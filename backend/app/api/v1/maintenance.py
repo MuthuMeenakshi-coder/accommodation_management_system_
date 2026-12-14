@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import desc
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_current_user, require_roles
 from app.database.session import get_db
@@ -13,6 +13,7 @@ from app.models import Building, Floor, Room, User
 from app.models.enums import (
     MaintenancePriority,
     MaintenanceStatus,
+    RoomStatus,
     UserRole,
 )
 from app.models.maintenance import MaintenanceRequest
@@ -58,12 +59,19 @@ ALLOWED_TRANSITIONS = {
 def get_request_or_404(
     db: Session,
     request_id: uuid.UUID,
+    *,
+    for_update: bool = False,
 ) -> MaintenanceRequest:
-    maintenance_request = (
+    query = (
         db.query(MaintenanceRequest)
+        .options(selectinload(MaintenanceRequest.reporter))
         .filter(MaintenanceRequest.id == request_id)
-        .first()
     )
+
+    if for_update:
+        query = query.with_for_update(of=MaintenanceRequest)
+
+    maintenance_request = query.first()
 
     if maintenance_request is None:
         raise HTTPException(
@@ -107,6 +115,12 @@ def validate_room(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Room not found or its building is inactive.",
+        )
+
+    if room.status == RoomStatus.INACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Maintenance requests cannot be created for inactive rooms.",
         )
 
     return room
@@ -209,7 +223,9 @@ def list_maintenance_requests(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    query = db.query(MaintenanceRequest)
+    query = db.query(MaintenanceRequest).options(
+        selectinload(MaintenanceRequest.reporter)
+    )
 
     # Residents can only see requests they reported.
     if current_user.role not in MANAGEMENT_ROLES:
@@ -240,6 +256,32 @@ def list_maintenance_requests(
     )
 
 
+@router.get("/assignees")
+def list_maintenance_assignees(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(*MANAGEMENT_ROLES)),
+):
+    """List active Admin and Accommodation Manager users eligible for assignment."""
+    users = (
+        db.query(User)
+        .filter(
+            User.is_active.is_(True),
+            User.role.in_(MANAGEMENT_ROLES),
+        )
+        .order_by(User.full_name.asc())
+        .all()
+    )
+    return [
+        {
+            "id": str(u.id),
+            "full_name": u.full_name,
+            "email": u.email,
+            "role": u.role.value if hasattr(u.role, "value") else str(u.role),
+        }
+        for u in users
+    ]
+
+
 @router.get(
     "/{request_id}",
     response_model=MaintenanceResponse,
@@ -249,6 +291,7 @@ def get_maintenance_request(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    # Read-only endpoint: no row lock required.
     maintenance_request = get_request_or_404(db, request_id)
 
     ensure_request_access(
@@ -271,7 +314,12 @@ def assign_maintenance_request(
         require_roles(*MANAGEMENT_ROLES)
     ),
 ):
-    maintenance_request = get_request_or_404(db, request_id)
+    # Lock the request row to prevent concurrent assignment updates.
+    maintenance_request = get_request_or_404(
+        db,
+        request_id,
+        for_update=True,
+    )
 
     if maintenance_request.status not in {
         MaintenanceStatus.OPEN,
@@ -303,7 +351,12 @@ def update_maintenance_status(
         require_roles(*MANAGEMENT_ROLES)
     ),
 ):
-    maintenance_request = get_request_or_404(db, request_id)
+    # Lock the request row before checking and changing its status.
+    maintenance_request = get_request_or_404(
+        db,
+        request_id,
+        for_update=True,
+    )
 
     current_status = maintenance_request.status
     new_status = payload.status
@@ -336,7 +389,10 @@ def update_maintenance_status(
         MaintenanceStatus.RESOLVED,
         MaintenanceStatus.REJECTED,
     }:
-        if not payload.resolution_notes or not payload.resolution_notes.strip():
+        if (
+            not payload.resolution_notes
+            or not payload.resolution_notes.strip()
+        ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Resolution notes are required for this status.",
@@ -352,6 +408,15 @@ def update_maintenance_status(
         )
 
     now = datetime.now(timezone.utc)
+
+    # Clear the previous technician assignment when reopening
+    # an assigned request.
+    if (
+        current_status == MaintenanceStatus.ASSIGNED
+        and new_status == MaintenanceStatus.OPEN
+    ):
+        maintenance_request.assigned_to = None
+        maintenance_request.assigned_at = None
 
     maintenance_request.status = new_status
 

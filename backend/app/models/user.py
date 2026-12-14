@@ -2,8 +2,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Enum as SQLAlchemyEnum
-from sqlalchemy import String, func
+from sqlalchemy import Boolean, DateTime, Enum as SQLAlchemyEnum, Index, String, func, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -13,6 +12,15 @@ from app.models.enums import UserRole
 
 class User(Base):
     __tablename__ = "users"
+
+    __table_args__ = (
+        Index(
+            "uq_users_single_admin",
+            "role",
+            unique=True,
+            postgresql_where=text("role = 'admin'"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

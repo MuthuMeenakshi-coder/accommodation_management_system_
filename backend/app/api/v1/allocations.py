@@ -65,7 +65,7 @@ def raise_conflict(code: str, message: str) -> None:
 
 def raise_invalid(code: str, message: str) -> None:
     raise HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail={"code": code, "message": message},
     )
 
@@ -263,6 +263,7 @@ def validate_bed_eligibility(
             "The selected bed is under maintenance or inactive.",
         )
 
+    building_policy = str(getattr(building, "gender_policy", "mixed")).lower()
     gender_policy = str(room.gender_policy).lower()
 
     employee_gender = getattr(
@@ -271,6 +272,24 @@ def validate_bed_eligibility(
         employee.gender,
     )
     employee_gender = str(employee_gender).lower()
+
+    if building_policy == "male" and employee_gender != "male":
+        raise_conflict(
+            "BUILDING_GENDER_POLICY_MISMATCH",
+            "This building is restricted to male employees.",
+        )
+
+    if building_policy == "female" and employee_gender != "female":
+        raise_conflict(
+            "BUILDING_GENDER_POLICY_MISMATCH",
+            "This building is restricted to female employees.",
+        )
+
+    if building_policy not in ("male", "female", "mixed"):
+        raise_conflict(
+            "INVALID_BUILDING_GENDER_POLICY",
+            "The building has an unsupported gender policy.",
+        )
 
     if gender_policy == "male" and employee_gender != "male":
         raise_conflict(
@@ -295,7 +314,7 @@ def ensure_allocation_access(
     allocation: Allocation,
     user: User,
 ) -> None:
-    if user.role == UserRole.RESIDENT:
+    if user.role not in MANAGEMENT_ROLES:
         employee = allocation.employee
 
         if employee.user_id != user.id:
@@ -308,6 +327,41 @@ def ensure_allocation_access(
                     ),
                 },
             )
+
+
+def ensure_room_has_capacity(
+    db: Session,
+    bed: Bed,
+    start_date: date,
+    end_date: date | None,
+    *,
+    exclude_allocation_id: UUID | None = None,
+) -> None:
+    from sqlalchemy import func, or_
+
+    window_end = end_date if end_date is not None else date.max
+    query = (
+        select(func.count(Allocation.id))
+        .join(Bed, Allocation.bed_id == Bed.id)
+        .where(
+            Bed.room_id == bed.room_id,
+            Allocation.status.in_(ACTIVE_ALLOCATION_STATUSES),
+            Allocation.start_date <= window_end,
+            or_(
+                Allocation.end_date.is_(None),
+                Allocation.end_date >= start_date,
+            ),
+        )
+    )
+    if exclude_allocation_id is not None:
+        query = query.where(Allocation.id != exclude_allocation_id)
+
+    overlapping_count = db.scalar(query) or 0
+    if overlapping_count >= bed.room.capacity:
+        raise_conflict(
+            "ROOM_CAPACITY_EXCEEDED",
+            "The room has reached its maximum occupancy capacity for these dates.",
+        )
 
 
 # ---------------------------------------------------------------------
@@ -344,7 +398,7 @@ def synchronize_bed_status(
     else:
         bed.status = BedStatus.AVAILABLE
 
-        
+
 
 def synchronize_room_status(
     db: Session,
@@ -423,7 +477,17 @@ def create_allocation(
                 "The selected bed is not available for allocation.",
             )
 
-        if allocation_data.monthly_rent != Decimal(bed.monthly_rent):
+        ensure_room_has_capacity(
+            db,
+            bed,
+            allocation_data.start_date,
+            allocation_data.end_date,
+        )
+
+        if (
+            allocation_data.monthly_rent is not None
+            and allocation_data.monthly_rent != Decimal(bed.monthly_rent)
+        ):
             raise_invalid(
                 "ALLOCATION_RENT_MISMATCH",
                 "Allocation rent must match the bed's configured monthly rent.",
@@ -437,6 +501,8 @@ def create_allocation(
             monthly_rent=bed.monthly_rent,
             status=AllocationStatus.RESERVED.value,
             notes=allocation_data.notes,
+            created_by=current_user.id,
+            updated_by=current_user.id,
         )
 
         db.add(allocation)
@@ -499,7 +565,7 @@ def list_allocations(
         joinedload(Allocation.bed),
     )
 
-    if current_user.role == UserRole.RESIDENT:
+    if current_user.role not in MANAGEMENT_ROLES:
         employee = get_employee_for_user(
             db,
             current_user,
@@ -656,6 +722,8 @@ def update_allocation(
         for field, value in updates.items():
             setattr(allocation, field, value)
 
+        allocation.updated_by = current_user.id
+
         db.commit()
         db.refresh(allocation)
 
@@ -749,6 +817,7 @@ def check_in(
 
         allocation.status = AllocationStatus.ACTIVE.value
         allocation.actual_check_in = datetime.now(timezone.utc)
+        allocation.updated_by = current_user.id
 
         if check_in_data.notes:
             allocation.notes = (
@@ -814,6 +883,15 @@ def check_out(
             )
 
         if (
+            allocation.actual_check_in is not None
+            and now < allocation.actual_check_in
+        ):
+            raise_conflict(
+                "INVALID_CHECK_OUT_DATE",
+                "Check-out cannot occur before check-in.",
+            )
+
+        if (
             allocation.end_date is not None
             and checkout_date > allocation.end_date
         ):
@@ -830,6 +908,7 @@ def check_out(
         allocation.status = AllocationStatus.CHECKED_OUT.value
         allocation.actual_check_out = now
         allocation.end_date = checkout_date
+        allocation.updated_by = current_user.id
 
         if check_out_data.notes:
             allocation.notes = (
@@ -944,6 +1023,14 @@ def transfer_allocation(
                 "The destination bed is not available.",
             )
 
+        ensure_room_has_capacity(
+            db,
+            new_bed,
+            transfer_date,
+            None,
+            exclude_allocation_id=allocation.id,
+        )
+
         new_allocation = Allocation(
             employee_id=allocation.employee_id,
             bed_id=new_bed.id,
@@ -955,6 +1042,8 @@ def transfer_allocation(
             status=AllocationStatus.RESERVED.value,
             transfer_reason=transfer_data.transfer_reason,
             notes=transfer_data.notes,
+            created_by=current_user.id,
+            updated_by=current_user.id,
         )
 
         # The existing allocation remains valid through today.
@@ -963,6 +1052,7 @@ def transfer_allocation(
         allocation.end_date = today
         allocation.actual_check_out = datetime.now(timezone.utc)
         allocation.status = AllocationStatus.TRANSFERRED.value
+        allocation.updated_by = current_user.id
 
         db.add(new_allocation)
         db.flush()
@@ -1034,6 +1124,7 @@ def cancel_allocation(
         )
 
         allocation.status = AllocationStatus.CANCELLED.value
+        allocation.updated_by = current_user.id
 
         cancellation_note = (
             f"Cancellation reason: {cancel_data.reason}"

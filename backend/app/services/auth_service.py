@@ -12,10 +12,72 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
+from app.models.employee import Employee
 from app.models.enums import UserRole
 from app.models.user import User
 from app.schemas.auth import AuthResponse, LoginRequest
 from app.schemas.user import UserCreate, UserResponse
+
+
+def _resolve_employee_link(
+    db: Session,
+    user_data: UserCreate,
+) -> Employee | None:
+    """
+    Resolve the employee record a resident registration links to.
+
+    Linking precedence:
+    1. An explicit employee code supplied during registration.
+    2. An employee record sharing the registration email.
+
+    Explicit codes must match an existing, unlinked employee record.
+    """
+
+    code = (user_data.employee_code or "").strip()
+
+    if code:
+        employee = db.scalar(
+            select(Employee).where(
+                func.lower(Employee.employee_code) == code.lower()
+            )
+        )
+
+        if employee is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "code": "EMPLOYEE_NOT_FOUND",
+                    "message": (
+                        "The provided employee code does not match "
+                        "any registered employee."
+                    ),
+                },
+            )
+
+        if employee.user_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "EMPLOYEE_ALREADY_LINKED",
+                    "message": (
+                        "This employee record is already linked "
+                        "to another user account."
+                    ),
+                },
+            )
+
+        return employee
+
+    employee = db.scalar(
+        select(Employee).where(
+            func.lower(Employee.email) == user_data.email.lower()
+        )
+    )
+
+    if employee is not None and employee.user_id is None:
+        return employee
+
+    return None
 
 
 def register_user(
@@ -23,6 +85,11 @@ def register_user(
     user_data: UserCreate,
 ) -> AuthResponse:
     """Register a new resident account and issue an access token."""
+
+    employee_link = _resolve_employee_link(
+        db,
+        user_data,
+    )
 
     existing_user = db.scalar(
         select(User).where(
@@ -61,6 +128,25 @@ def register_user(
                 "message": "An account with these details already exists.",
             },
         ) from exc
+
+    if employee_link is not None:
+        employee_link.user_id = user.id
+
+        try:
+            db.commit()
+
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "EMPLOYEE_LINK_CONFLICT",
+                    "message": (
+                        "The employee record could not be linked "
+                        "to the new account."
+                    ),
+                },
+            ) from exc
 
     access_token = create_access_token(user.id)
 

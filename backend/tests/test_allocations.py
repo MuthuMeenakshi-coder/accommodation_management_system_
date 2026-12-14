@@ -7,7 +7,10 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
-from app.core.security import hash_password
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from app.core.security import create_access_token, hash_password
 from app.database.session import SessionLocal
 from app.models.allocation import Allocation
 from app.models.bed import Bed
@@ -62,14 +65,22 @@ def allocation_context(client: TestClient):
     employee_one_email = unique_email()
     employee_two_email = unique_email()
 
+    created_admin = False
+
     with SessionLocal() as db:
-        admin = User(
-            email=admin_email,
-            password_hash=hash_password(TEST_PASSWORD),
-            full_name="Allocation Test Admin",
-            role=UserRole.ADMIN,
-            is_active=True,
-        )
+        admin = db.scalar(select(User).where(User.role == UserRole.ADMIN))
+        if admin is None:
+            admin = User(
+                email=admin_email,
+                password_hash=hash_password(TEST_PASSWORD),
+                full_name="Allocation Test Admin",
+                role=UserRole.ADMIN,
+                is_active=True,
+            )
+            db.add(admin)
+            created_admin = True
+        else:
+            admin_email = admin.email
 
         manager = User(
             email=manager_email,
@@ -87,7 +98,7 @@ def allocation_context(client: TestClient):
             is_active=True,
         )
 
-        db.add_all([admin, manager, resident])
+        db.add_all([manager, resident])
         db.flush()
 
         employee_one = Employee(
@@ -182,7 +193,9 @@ def allocation_context(client: TestClient):
             "floor_id": floor.id,
         }
 
-    context["admin_headers"] = login_headers(client, admin_email)
+    context["admin_headers"] = {
+        "Authorization": f"Bearer {create_access_token(context['admin_id'])}"
+    }
     context["manager_headers"] = login_headers(client, manager_email)
     context["resident_headers"] = login_headers(client, resident_email)
 
@@ -235,15 +248,16 @@ def allocation_context(client: TestClient):
             )
         )
 
+        user_ids_to_delete = [
+            context["manager_id"],
+            context["resident_id"],
+        ]
+        if created_admin:
+            user_ids_to_delete.append(context["admin_id"])
+
         db.execute(
             delete(User).where(
-                User.id.in_(
-                    [
-                        context["admin_id"],
-                        context["manager_id"],
-                        context["resident_id"],
-                    ]
-                )
+                User.id.in_(user_ids_to_delete)
             )
         )
 
@@ -1150,3 +1164,539 @@ def test_transfer_active_allocation_success(
         assert old_allocation.end_date == date.today()
         assert old_allocation.actual_check_out is not None
         assert new_bed.status == BedStatus.RESERVED
+
+
+def test_resident_cannot_update_allocation(
+    client: TestClient,
+    allocation_context,
+):
+    create_response = create_allocation(
+        client,
+        allocation_context,
+    )
+    assert create_response.status_code == 201
+
+    allocation_id = create_response.json()["id"]
+
+    response = client.patch(
+        f"/api/v1/allocations/{allocation_id}",
+        json={"notes": "Unauthorized update"},
+        headers=allocation_context["resident_headers"],
+    )
+
+    assert response.status_code == 403
+
+
+def test_resident_cannot_check_out_allocation(
+    client: TestClient,
+    allocation_context,
+):
+    create_response = create_allocation(
+        client,
+        allocation_context,
+    )
+    assert create_response.status_code == 201
+
+    allocation_id = create_response.json()["id"]
+
+    check_in_response = client.post(
+        f"/api/v1/allocations/{allocation_id}/check-in",
+        json={},
+        headers=allocation_context["admin_headers"],
+    )
+    assert check_in_response.status_code == 200
+
+    response = client.post(
+        f"/api/v1/allocations/{allocation_id}/check-out",
+        json={},
+        headers=allocation_context["resident_headers"],
+    )
+
+    assert response.status_code == 403
+
+
+def test_resident_cannot_cancel_allocation(
+    client: TestClient,
+    allocation_context,
+):
+    create_response = create_allocation(
+        client,
+        allocation_context,
+    )
+    assert create_response.status_code == 201
+
+    allocation_id = create_response.json()["id"]
+
+    response = client.post(
+        f"/api/v1/allocations/{allocation_id}/cancel",
+        json={"reason": "Unauthorized cancellation"},
+        headers=allocation_context["resident_headers"],
+    )
+
+    assert response.status_code == 403
+
+
+def test_resident_cannot_transfer_allocation(
+    client: TestClient,
+    allocation_context,
+):
+    yesterday = date.today() - timedelta(days=1)
+
+    with SessionLocal() as db:
+        allocation = Allocation(
+            employee_id=allocation_context["employee_one_id"],
+            bed_id=allocation_context["bed_one_id"],
+            start_date=yesterday,
+            end_date=None,
+            actual_check_in=datetime.now(timezone.utc),
+            actual_check_out=None,
+            monthly_rent=MONTHLY_RENT,
+            status=AllocationStatus.ACTIVE.value,
+        )
+
+        db.add(allocation)
+
+        bed = db.get(Bed, allocation_context["bed_one_id"])
+        bed.status = BedStatus.OCCUPIED
+
+        room = db.get(Room, allocation_context["room_id"])
+        room.status = RoomStatus.OCCUPIED
+
+        db.commit()
+        db.refresh(allocation)
+
+        allocation_id = allocation.id
+
+    response = client.post(
+        f"/api/v1/allocations/{allocation_id}/transfer",
+        json={
+            "new_bed_id": str(allocation_context["bed_two_id"]),
+            "transfer_reason": "Unauthorized transfer",
+        },
+        headers=allocation_context["resident_headers"],
+    )
+
+    assert response.status_code == 403
+
+
+
+
+def test_check_in_after_end_date_returns_conflict(
+    client: TestClient,
+    allocation_context,
+):
+    today = date.today()
+
+    # Create a valid allocation first.
+    create_response = create_allocation(
+        client,
+        allocation_context,
+        start_date=today,
+        end_date=today,
+    )
+
+    assert create_response.status_code == 201, create_response.text
+
+    allocation_id = create_response.json()["id"]
+
+    # Simulate an expired allocation directly in the database.
+    yesterday = today - timedelta(days=1)
+
+    with SessionLocal() as db:
+        allocation = db.scalar(
+            select(Allocation).where(
+                Allocation.id == uuid.UUID(allocation_id)
+            )
+        )
+
+        assert allocation is not None
+
+        allocation.start_date = yesterday
+        allocation.end_date = yesterday
+
+        db.commit()
+
+    # Attempt check-in after the allocation has expired.
+    response = client.post(
+        f"/api/v1/allocations/{allocation_id}/check-in",
+        json={"notes": "Resident checked in"},
+        headers=allocation_context["manager_headers"],
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "ALLOCATION_EXPIRED"
+
+
+def test_check_out_after_end_date_returns_conflict(
+    client: TestClient,
+    allocation_context,
+):
+    yesterday = date.today() - timedelta(days=1)
+
+    with SessionLocal() as db:
+        allocation = Allocation(
+            employee_id=allocation_context["employee_one_id"],
+            bed_id=allocation_context["bed_one_id"],
+            start_date=yesterday - timedelta(days=5),
+            end_date=yesterday,
+            actual_check_in=datetime.now(timezone.utc),
+            actual_check_out=None,
+            monthly_rent=MONTHLY_RENT,
+            status=AllocationStatus.ACTIVE.value,
+        )
+
+        db.add(allocation)
+
+        bed = db.get(Bed, allocation_context["bed_one_id"])
+        bed.status = BedStatus.OCCUPIED
+
+        room = db.get(Room, allocation_context["room_id"])
+        room.status = RoomStatus.OCCUPIED
+
+        db.commit()
+        db.refresh(allocation)
+
+        allocation_id = allocation.id
+
+    response = client.post(
+        f"/api/v1/allocations/{allocation_id}/check-out",
+        json={},
+        headers=allocation_context["admin_headers"],
+    )
+
+    assert response.status_code == 409, response.text
+    assert (
+        response.json()["detail"]["code"]
+        == "ALLOCATION_ALREADY_EXPIRED"
+    )
+
+
+def test_update_allocation_rejects_end_date_before_start_date(
+    client: TestClient,
+    allocation_context,
+):
+    create_response = create_allocation(
+        client,
+        allocation_context,
+    )
+
+    assert create_response.status_code == 201, create_response.text
+
+    allocation_id = create_response.json()["id"]
+
+    invalid_end_date = date.today() - timedelta(days=1)
+
+    response = client.patch(
+        f"/api/v1/allocations/{allocation_id}",
+        json={"end_date": invalid_end_date.isoformat()},
+        headers=allocation_context["admin_headers"],
+    )
+
+    # Pydantic validation errors may return a list in detail.
+    assert response.status_code == 422, response.text
+
+
+def test_transfer_after_end_date_returns_conflict(
+    client: TestClient,
+    allocation_context,
+):
+    yesterday = date.today() - timedelta(days=1)
+
+    with SessionLocal() as db:
+        allocation = Allocation(
+            employee_id=allocation_context["employee_one_id"],
+            bed_id=allocation_context["bed_one_id"],
+            start_date=yesterday - timedelta(days=5),
+            end_date=yesterday,
+            actual_check_in=datetime.now(timezone.utc),
+            actual_check_out=None,
+            monthly_rent=MONTHLY_RENT,
+            status=AllocationStatus.ACTIVE.value,
+        )
+
+        db.add(allocation)
+
+        bed = db.get(Bed, allocation_context["bed_one_id"])
+        bed.status = BedStatus.OCCUPIED
+
+        room = db.get(Room, allocation_context["room_id"])
+        room.status = RoomStatus.OCCUPIED
+
+        db.commit()
+        db.refresh(allocation)
+
+        allocation_id = allocation.id
+
+    response = client.post(
+        f"/api/v1/allocations/{allocation_id}/transfer",
+        json={
+            "new_bed_id": str(
+                allocation_context["bed_two_id"]
+            ),
+            "transfer_reason": "Testing expired allocation transfer",
+        },
+        headers=allocation_context["admin_headers"],
+    )
+
+    assert response.status_code == 409, response.text
+    assert (
+        response.json()["detail"]["code"]
+        == "ALLOCATION_ALREADY_EXPIRED"
+    )
+
+
+def test_list_allocations_supports_bed_filter(
+    client: TestClient,
+    allocation_context,
+):
+    first = create_allocation(
+        client,
+        allocation_context,
+    )
+    second = create_allocation(
+        client,
+        allocation_context,
+        employee_id=allocation_context["employee_two_id"],
+        bed_id=allocation_context["bed_two_id"],
+    )
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+
+    response = client.get(
+        "/api/v1/allocations",
+        params={
+            "bed_id": str(allocation_context["bed_two_id"]),
+        },
+        headers=allocation_context["admin_headers"],
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()) == 1
+    assert response.json()[0]["bed_id"] == str(
+        allocation_context["bed_two_id"]
+    )
+
+
+def test_list_allocations_supports_status_filter(
+    client: TestClient,
+    allocation_context,
+):
+    created = create_allocation(
+        client,
+        allocation_context,
+    )
+
+    assert created.status_code == 201, created.text
+
+    response = client.get(
+        "/api/v1/allocations",
+        params={"status": AllocationStatus.RESERVED.value},
+        headers=allocation_context["admin_headers"],
+    )
+
+    assert response.status_code == 200, response.text
+
+    # Assert that the created allocation appears and all returned items
+    # have the requested status.  The database may contain other
+    # RESERVED allocations from seeded or prior test data, so we do not
+    # assert an exact count.
+    returned_ids = {item["id"] for item in response.json()}
+    assert created.json()["id"] in returned_ids
+    assert all(
+        item["status"] == AllocationStatus.RESERVED.value
+        for item in response.json()
+    )
+
+
+def test_list_allocations_supports_date_range_filter(
+    client: TestClient,
+    allocation_context,
+):
+    today = date.today()
+
+    first = create_allocation(
+        client,
+        allocation_context,
+        start_date=today + timedelta(days=1),
+        end_date=today + timedelta(days=5),
+    )
+
+    second = create_allocation(
+        client,
+        allocation_context,
+        employee_id=allocation_context["employee_two_id"],
+        bed_id=allocation_context["bed_two_id"],
+        start_date=today + timedelta(days=10),
+        end_date=today + timedelta(days=15),
+    )
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+
+    response = client.get(
+        "/api/v1/allocations",
+        params={
+            "start_date": (today + timedelta(days=3)).isoformat(),
+            "end_date": (today + timedelta(days=7)).isoformat(),
+        },
+        headers=allocation_context["admin_headers"],
+    )
+
+    assert response.status_code == 200, response.text
+
+    returned_ids = {
+        item["id"] for item in response.json()
+    }
+
+    assert first.json()["id"] in returned_ids
+    assert second.json()["id"] not in returned_ids
+
+
+def test_list_allocations_supports_pagination(
+    client: TestClient,
+    allocation_context,
+):
+    today = date.today()
+
+    created_ids = []
+
+    for offset, employee_key, bed_key in [
+        (100, "employee_one_id", "bed_one_id"),
+        (101, "employee_two_id", "bed_two_id"),
+    ]:
+        response = create_allocation(
+            client,
+            allocation_context,
+            employee_id=allocation_context[employee_key],
+            bed_id=allocation_context[bed_key],
+            start_date=today + timedelta(days=offset),
+        )
+
+        assert response.status_code == 201, response.text
+        created_ids.append(response.json()["id"])
+
+    response = client.get(
+        "/api/v1/allocations",
+        params={
+            "start_date": (today + timedelta(days=100)).isoformat(),
+            "skip": 1,
+            "limit": 1,
+        },
+        headers=allocation_context["admin_headers"],
+    )
+
+    assert response.status_code == 200, response.text
+    assert len(response.json()) == 1
+
+    # Results are ordered by start_date descending.
+    assert response.json()[0]["id"] == created_ids[0]
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_status"),
+    [
+        ({"skip": -1}, 422),
+        ({"limit": 0}, 422),
+        ({"limit": 101}, 422),
+    ],
+)
+def test_list_allocations_rejects_invalid_pagination_parameters(
+    client: TestClient,
+    allocation_context,
+    params,
+    expected_status,
+):
+    response = client.get(
+        "/api/v1/allocations",
+        params=params,
+        headers=allocation_context["admin_headers"],
+    )
+
+    assert response.status_code == expected_status, response.text
+
+def test_concurrent_allocation_requests_for_same_bed(
+    client: TestClient,
+    allocation_context,
+):
+    context = allocation_context
+
+    request_barrier = Barrier(2)
+
+    payloads = [
+        {
+            "employee_id": str(context["employee_one_id"]),
+            "bed_id": str(context["bed_one_id"]),
+            "start_date": date.today().isoformat(),
+            "monthly_rent": "500.00",
+        },
+        {
+            "employee_id": str(context["employee_two_id"]),
+            "bed_id": str(context["bed_one_id"]),
+            "start_date": date.today().isoformat(),
+            "monthly_rent": "500.00",
+        },
+    ]
+
+    def submit_allocation(payload):
+        request_barrier.wait(timeout=10)
+
+        return client.post(
+            "/api/v1/allocations",
+            json=payload,
+            headers=context["admin_headers"],
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(submit_allocation, payload)
+            for payload in payloads
+        ]
+
+        responses = [
+            future.result(timeout=30)
+            for future in futures
+        ]
+
+    successful_responses = [
+        response
+        for response in responses
+        if 200 <= response.status_code < 300
+    ]
+
+    failed_responses = [
+        response
+        for response in responses
+        if response.status_code >= 400
+    ]
+
+    # Exactly one request must successfully reserve the bed.
+    assert len(successful_responses) == 1, [
+        response.json() for response in responses
+    ]
+
+    # The competing request must be rejected as a conflict.
+    assert len(failed_responses) == 1
+    assert failed_responses[0].status_code == 409
+
+    # Verify the persisted database state.
+    with SessionLocal() as db:
+        allocations = db.scalars(
+            select(Allocation).where(
+                Allocation.bed_id == context["bed_one_id"]
+            )
+        ).all()
+
+        bed = db.get(
+            Bed,
+            context["bed_one_id"],
+        )
+
+        assert len(allocations) == 1
+        assert bed is not None
+        assert bed.status == BedStatus.RESERVED
+
+        assert allocations[0].employee_id in {
+            context["employee_one_id"],
+            context["employee_two_id"],
+        }

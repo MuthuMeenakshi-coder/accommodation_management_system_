@@ -62,11 +62,13 @@ class Allocation(Base):
     start_date: Mapped[date] = mapped_column(
         Date,
         nullable=False,
+        index=True,
     )
 
     end_date: Mapped[date | None] = mapped_column(
         Date,
         nullable=True,
+        index=True,
     )
 
     actual_check_in: Mapped[datetime | None] = mapped_column(
@@ -89,6 +91,7 @@ class Allocation(Base):
         String(20),
         nullable=False,
         default=AllocationStatus.RESERVED.value,
+        index=True,
     )
 
     transfer_reason: Mapped[str | None] = mapped_column(
@@ -98,6 +101,18 @@ class Allocation(Base):
 
     notes: Mapped[str | None] = mapped_column(
         Text,
+        nullable=True,
+    )
+
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
     )
 

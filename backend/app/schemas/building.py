@@ -18,6 +18,7 @@ class BuildingCreate(APIBaseSchema):
         max_digits=8,
         decimal_places=2,
     )
+    gender_policy: str = "mixed"
 
     @field_validator("code", "name", "address")
     @classmethod
@@ -25,6 +26,14 @@ class BuildingCreate(APIBaseSchema):
         if not value.strip():
             raise ValueError("This field cannot be empty.")
         return value.strip()
+
+    @field_validator("gender_policy")
+    @classmethod
+    def validate_gender_policy(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"male", "female", "mixed"}:
+            raise ValueError("Gender policy must be male, female, or mixed.")
+        return normalized
 
 
 class BuildingUpdate(APIBaseSchema):
@@ -37,6 +46,7 @@ class BuildingUpdate(APIBaseSchema):
         max_digits=8,
         decimal_places=2,
     )
+    gender_policy: str | None = None
     is_active: bool | None = None
 
     @field_validator("code", "name", "address")
@@ -48,6 +58,16 @@ class BuildingUpdate(APIBaseSchema):
             return value.strip()
         return value
 
+    @field_validator("gender_policy")
+    @classmethod
+    def validate_gender_policy(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        normalized = value.strip().lower()
+        if normalized not in {"male", "female", "mixed"}:
+            raise ValueError("Gender policy must be male, female, or mixed.")
+        return normalized
+
 
 class BuildingResponse(APIBaseSchema):
     id: uuid.UUID
@@ -55,6 +75,7 @@ class BuildingResponse(APIBaseSchema):
     name: str
     address: str
     worksite_distance_km: Decimal | None
+    gender_policy: str
     is_active: bool
     created_at: datetime
     updated_at: datetime

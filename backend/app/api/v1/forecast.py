@@ -10,6 +10,7 @@ from app.ai.forecasting_service import (
 )
 from app.ai.occupancy_forecast import OccupancyForecastError
 from app.api.dependencies import require_roles
+from app.api.v1.ai import build_occupancy_forecast_response
 from app.database.session import get_db
 from app.models.enums import UserRole
 from app.models.user import User
@@ -58,27 +59,7 @@ def get_occupancy_forecast(
             forecast_end_date=end_date,
         )
 
-        return OccupancyForecastResponse(
-            forecast_start_date=result.forecast_start_date,
-            forecast_end_date=result.forecast_end_date,
-            total_usable_beds=result.total_usable_beds,
-            peak_projected_demand=result.peak_projected_demand,
-            peak_occupancy_percentage=result.peak_occupancy_percentage,
-            maximum_shortage=result.maximum_shortage,
-            daily_forecasts=[
-                {
-                    "forecast_date": item.forecast_date,
-                    "existing_occupancy": item.existing_occupancy,
-                    "planned_hiring_demand": item.planned_hiring_demand,
-                    "projected_demand": item.projected_demand,
-                    "usable_bed_capacity": item.usable_bed_capacity,
-                    "available_beds": item.available_beds,
-                    "shortage": item.shortage,
-                    "occupancy_percentage": item.occupancy_percentage,
-                }
-                for item in result.daily_forecasts
-            ],
-        )
+        return build_occupancy_forecast_response(result)
 
     except OccupancyForecastError as exc:
         raise HTTPException(

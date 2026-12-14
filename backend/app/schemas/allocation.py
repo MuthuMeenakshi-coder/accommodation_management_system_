@@ -14,7 +14,8 @@ class AllocationCreate(APIBaseSchema):
     bed_id: uuid.UUID
     start_date: date
     end_date: date | None = None
-    monthly_rent: Decimal = Field(
+    monthly_rent: Decimal | None = Field(
+        default=None,
         ge=0,
         max_digits=10,
         decimal_places=2,

@@ -71,6 +71,11 @@ class Room(Base):
         nullable=False,
     )
 
+    amenities: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+    )
+
     status: Mapped[RoomStatus] = mapped_column(
         SQLAlchemyEnum(
             RoomStatus,

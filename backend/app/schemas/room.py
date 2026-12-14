@@ -14,6 +14,7 @@ class RoomCreate(APIBaseSchema):
     room_type: str = Field(min_length=2, max_length=50)
     capacity: int = Field(ge=1, le=20)
     gender_policy: str = "mixed"
+    amenities: str | None = Field(default=None, max_length=500)
     status: RoomStatus = RoomStatus.AVAILABLE
 
     @field_validator("room_number", "room_type")
@@ -22,6 +23,14 @@ class RoomCreate(APIBaseSchema):
         if not value.strip():
             raise ValueError("This field cannot be empty.")
         return value.strip()
+
+    @field_validator("amenities")
+    @classmethod
+    def normalize_amenities(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("gender_policy")
     @classmethod
@@ -41,7 +50,25 @@ class RoomUpdate(APIBaseSchema):
     room_type: str | None = Field(default=None, min_length=2, max_length=50)
     capacity: int | None = Field(default=None, ge=1, le=20)
     gender_policy: str | None = None
+    amenities: str | None = Field(default=None, max_length=500)
     status: RoomStatus | None = None
+
+    @field_validator("room_number", "room_type")
+    @classmethod
+    def validate_optional_strings(cls, value: str | None) -> str | None:
+        if value is not None:
+            if not value.strip():
+                raise ValueError("This field cannot be empty.")
+            return value.strip()
+        return value
+
+    @field_validator("amenities")
+    @classmethod
+    def normalize_amenities(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
     @field_validator("gender_policy")
     @classmethod
@@ -66,6 +93,7 @@ class RoomResponse(APIBaseSchema):
     room_type: str
     capacity: int
     gender_policy: str
+    amenities: str | None = None
     status: RoomStatus
     created_at: datetime
     updated_at: datetime

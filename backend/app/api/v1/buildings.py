@@ -2,19 +2,43 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user, require_roles
 from app.database.session import get_db
+from app.models.allocation import Allocation
+from app.models.bed import Bed
 from app.models.building import Building
-from app.models.enums import UserRole
+from app.models.employee import Employee
+from app.models.enums import AllocationStatus, UserRole
+from app.models.floor import Floor
+from app.models.room import Room
 from app.models.user import User
 from app.schemas.building import BuildingCreate, BuildingResponse, BuildingUpdate
 
 
 router = APIRouter(prefix="/buildings", tags=["Buildings"])
+
+
+def _has_active_allocations_in_building(db: Session, building_id: UUID) -> bool:
+    return (
+        db.scalar(
+            select(Allocation.id)
+            .join(Bed, Allocation.bed_id == Bed.id)
+            .join(Room, Bed.room_id == Room.id)
+            .join(Floor, Room.floor_id == Floor.id)
+            .where(
+                Floor.building_id == building_id,
+                Allocation.status.in_(
+                    [AllocationStatus.ACTIVE, AllocationStatus.RESERVED]
+                ),
+            )
+            .limit(1)
+        )
+        is not None
+    )
 
 
 @router.post(
@@ -74,6 +98,7 @@ def list_buildings(
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
     include_inactive: bool = Query(default=False),
+    search: str | None = Query(default=None, min_length=1, max_length=150),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -81,6 +106,16 @@ def list_buildings(
 
     if not include_inactive:
         query = query.where(Building.is_active.is_(True))
+
+    if search is not None:
+        term = f"%{search.strip()}%"
+        query = query.where(
+            or_(
+                Building.code.ilike(term),
+                Building.name.ilike(term),
+                Building.address.ilike(term),
+            )
+        )
 
     query = query.order_by(Building.name).offset(skip).limit(limit)
 
@@ -144,6 +179,68 @@ def update_building(
                 },
             )
 
+    if updates.get("is_active") is False and building.is_active:
+        if _has_active_allocations_in_building(db, building_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "BUILDING_HAS_ACTIVE_ALLOCATIONS",
+                    "message": (
+                        "Cannot deactivate a building that has active "
+                        "or reserved allocations."
+                    ),
+                },
+            )
+
+    if "gender_policy" in updates:
+        new_policy = updates["gender_policy"]
+        if new_policy in ("male", "female"):
+            conflicting_room = db.scalar(
+                select(Room.id)
+                .join(Floor, Room.floor_id == Floor.id)
+                .where(
+                    Floor.building_id == building_id,
+                    func.lower(Room.gender_policy) != new_policy,
+                )
+                .limit(1)
+            )
+            if conflicting_room is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "BUILDING_GENDER_POLICY_CONFLICT",
+                        "message": (
+                            f"Cannot set building gender policy to '{new_policy}' "
+                            "while rooms with another gender policy exist."
+                        ),
+                    },
+                )
+            occupant_genders = db.scalars(
+                select(Employee.gender)
+                .join(Allocation, Allocation.employee_id == Employee.id)
+                .join(Bed, Allocation.bed_id == Bed.id)
+                .join(Room, Bed.room_id == Room.id)
+                .join(Floor, Room.floor_id == Floor.id)
+                .where(
+                    Floor.building_id == building_id,
+                    Allocation.status.in_(
+                        [AllocationStatus.ACTIVE, AllocationStatus.RESERVED]
+                    ),
+                )
+            ).all()
+            for g in occupant_genders:
+                if str(getattr(g, "value", g)).lower() != new_policy:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "BUILDING_GENDER_POLICY_CONFLICT",
+                            "message": (
+                                f"Cannot set building gender policy to '{new_policy}' "
+                                "while an active or reserved occupant does not match."
+                            ),
+                        },
+                    )
+
     for field, value in updates.items():
         setattr(building, field, value)
 
@@ -194,6 +291,18 @@ def deactivate_building(
             detail={
                 "code": "BUILDING_ALREADY_INACTIVE",
                 "message": "The building is already inactive.",
+            },
+        )
+
+    if _has_active_allocations_in_building(db, building_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "BUILDING_HAS_ACTIVE_ALLOCATIONS",
+                "message": (
+                    "Cannot deactivate a building that has active "
+                    "or reserved allocations."
+                ),
             },
         )
 

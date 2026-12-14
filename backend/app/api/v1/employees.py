@@ -52,6 +52,35 @@ def get_employee_or_404(db: Session, employee_id: UUID) -> Employee:
     return employee
 
 
+@router.get(
+    "/me",
+    response_model=EmployeeResponse,
+    summary="Get the current resident's linked employee profile",
+)
+def get_my_employee_profile(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return the employee record linked to the authenticated user's account."""
+
+    employee = db.scalar(
+        select(Employee).where(Employee.user_id == current_user.id)
+    )
+
+    if employee is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "code": "EMPLOYEE_PROFILE_NOT_LINKED",
+                "message": (
+                    "Your account is not linked to an employee profile."
+                ),
+            },
+        )
+
+    return employee
+
+
 def check_active_allocations(
     db: Session,
     employee_id: UUID,
@@ -277,6 +306,68 @@ def update_employee(
                 "message": "At least one field must be provided.",
             },
         )
+
+    if "email" in updates:
+        if updates["email"] is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "INVALID_EMAIL",
+                    "message": "Email cannot be null.",
+                },
+            )
+        normalized_email = str(updates["email"]).strip().lower()
+        duplicate_email = db.scalar(
+            select(Employee.id).where(
+                func.lower(Employee.email) == normalized_email,
+                Employee.id != employee_id,
+            )
+        )
+        if duplicate_email is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "EMPLOYEE_ALREADY_EXISTS",
+                    "message": "An employee with this email already exists.",
+                },
+            )
+        updates["email"] = normalized_email
+
+    if "user_id" in updates and updates["user_id"] is not None:
+        linked_user = db.get(User, updates["user_id"])
+        if linked_user is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "code": "USER_NOT_FOUND",
+                    "message": "The linked user account was not found.",
+                },
+            )
+        if not linked_user.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "USER_INACTIVE",
+                    "message": "Cannot link an inactive user account.",
+                },
+            )
+        existing_link = db.scalar(
+            select(Employee.id).where(
+                Employee.user_id == updates["user_id"],
+                Employee.id != employee_id,
+            )
+        )
+        if existing_link is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "USER_ALREADY_LINKED",
+                    "message": (
+                        "This user account is already linked "
+                        "to another employee."
+                    ),
+                },
+            )
 
     new_start_date = updates.get(
         "contract_start_date",

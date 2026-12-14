@@ -61,6 +61,8 @@ def create_hiring_plan(
         expected_start_date=payload.expected_start_date,
         worksite=worksite,
         notes=payload.notes,
+        created_by=current_user.id,
+        updated_by=current_user.id,
     )
 
     try:
@@ -281,6 +283,7 @@ def update_hiring_plan(
     try:
         for field, value in updates.items():
             setattr(hiring_plan, field, value)
+        hiring_plan.updated_by = current_user.id
 
         db.commit()
         db.refresh(hiring_plan)

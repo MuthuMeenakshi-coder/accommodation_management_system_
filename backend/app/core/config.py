@@ -26,6 +26,16 @@ class Settings(BaseSettings):
         gt=0,
         le=1440,
     )
+    FRONTEND_BASE_URL: str = ""
+
+    # Optional external LLM configuration (falls back to deterministic engine when unset/unavailable)
+    AI_PROVIDER: Literal["auto", "gemini", "openai", "none"] = "auto"
+    AI_API_KEY: SecretStr | None = None
+    GEMINI_API_KEY: SecretStr | None = None
+    OPENAI_API_KEY: SecretStr | None = None
+    AI_MODEL: str = ""
+    AI_BASE_URL: str = ""
+    AI_TIMEOUT_SECONDS: float = Field(default=6.0, gt=0.5, le=30.0)
 
     @property
     def DATABASE_URL(self) -> str:

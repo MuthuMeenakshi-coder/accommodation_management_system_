@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     Enum as SQLAlchemyEnum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -89,6 +90,15 @@ class InventoryItem(Base):
     )
 
     room: Mapped["Room | None"] = relationship("Room")
+
+
+# Case-insensitive unique constraint on asset_tag.
+# Matches the existing PostgreSQL migration.
+Index(
+    "uq_inventory_asset_tag_lower",
+    func.lower(InventoryItem.asset_tag),
+    unique=True,
+)
 
 
 class InventoryHandover(Base):

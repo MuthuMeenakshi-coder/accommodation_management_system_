@@ -1,6 +1,5 @@
 
 import uuid
-
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -10,13 +9,17 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_current_user, require_roles
 from app.database.session import get_db
-from app.models.enums import UserRole
 from app.models.allocation import Allocation
+from app.models.building import Building
 from app.models.employee import Employee
+from app.models.enums import (
+    AllocationStatus,
+    RoomStatus,
+    UserRole,
+)
+from app.models.floor import Floor
 from app.models.inventory import InventoryHandover, InventoryItem
 from app.models.room import Room
-from app.models.floor import Floor
-from app.models.building import Building
 from app.models.user import User
 from app.schemas.inventory import (
     InventoryHandoverCreate,
@@ -114,17 +117,29 @@ def validate_room(
         db.query(Room)
         .join(Floor, Room.floor_id == Floor.id)
         .join(Building, Floor.building_id == Building.id)
-        .filter(
-            Room.id == room_id,
-            Building.is_active.is_(True),
-        )
+        .filter(Room.id == room_id)
         .first()
     )
 
     if room is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Room not found or its building is inactive.",
+            detail="Room not found.",
+        )
+
+    if not room.floor.building.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Inventory cannot be assigned to an inactive building.",
+        )
+
+    if room.status not in (
+        RoomStatus.AVAILABLE,
+        RoomStatus.OCCUPIED,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Inventory cannot be assigned to an inactive or maintenance room.",
         )
 
 
@@ -133,10 +148,10 @@ def get_outstanding_quantity(
     item_id: uuid.UUID,
 ) -> int:
     """
-    Net quantity currently issued to residents.
+    Returns the net quantity issued across all allocations.
 
-    check_in  = issued
-    check_out = returned
+    check_in  = issued to resident
+    check_out = returned by resident
     """
     net_quantity = (
         db.query(
@@ -155,6 +170,40 @@ def get_outstanding_quantity(
         )
         .filter(
             InventoryHandover.inventory_item_id == item_id
+        )
+        .scalar()
+    )
+
+    return int(net_quantity or 0)
+
+
+def get_allocation_outstanding_quantity(
+    db: Session,
+    allocation_id: uuid.UUID,
+    item_id: uuid.UUID,
+) -> int:
+    """
+    Returns the net quantity issued to one allocation
+    for one inventory item.
+    """
+    net_quantity = (
+        db.query(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            InventoryHandover.handover_type == "check_in",
+                            InventoryHandover.quantity,
+                        ),
+                        else_=-InventoryHandover.quantity,
+                    )
+                ),
+                0,
+            )
+        )
+        .filter(
+            InventoryHandover.allocation_id == allocation_id,
+            InventoryHandover.inventory_item_id == item_id,
         )
         .scalar()
     )
@@ -188,7 +237,6 @@ def commit_and_refresh(
 
 # ---------------------------------------------------------------------
 # Inventory handovers
-# Static handover routes are declared before /{item_id} routes.
 # ---------------------------------------------------------------------
 
 @router.post(
@@ -203,67 +251,129 @@ def create_inventory_handover(
         require_roles(*MANAGEMENT_ROLES)
     ),
 ):
-    # Lock the inventory item so simultaneous handovers cannot
-    # issue more units than the available stock.
-    item = get_item_or_404(
-        db,
-        payload.inventory_item_id,
-        lock=True,
-    )
-
-    allocation = get_allocation_or_404(
-        db,
-        payload.allocation_id,
-        lock=True,
-    )
-
-    if allocation.actual_check_in is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Inventory cannot be handed over before the employee checks in.",
+    try:
+        # All handover operations acquire locks in this order:
+        # allocation first, then inventory item.
+        allocation = get_allocation_or_404(
+            db,
+            payload.allocation_id,
+            lock=True,
         )
 
-    outstanding = get_outstanding_quantity(
-        db,
-        item.id,
-    )
+        item = get_item_or_404(
+            db,
+            payload.inventory_item_id,
+            lock=True,
+        )
 
-    if payload.handover_type == "check_in":
-        available_quantity = item.quantity - outstanding
-
-        if payload.quantity > available_quantity:
+        if (
+            allocation.status != AllocationStatus.ACTIVE
+            or allocation.actual_check_in is None
+            or allocation.actual_check_out is not None
+        ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
-                    f"Insufficient inventory. Available quantity: "
-                    f"{available_quantity}."
+                    "Inventory cannot be issued or returned for an "
+                    "allocation that is not currently active."
                 ),
             )
 
-    elif payload.handover_type == "check_out":
-        if payload.quantity > outstanding:
+        global_outstanding = get_outstanding_quantity(
+            db,
+            item.id,
+        )
+
+        allocation_outstanding = get_allocation_outstanding_quantity(
+            db,
+            allocation.id,
+            item.id,
+        )
+
+        if global_outstanding < 0 or allocation_outstanding < 0:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
-                    f"Return quantity exceeds the outstanding issued "
-                    f"quantity of {outstanding}."
+                    "Inventory handover history contains an inconsistent "
+                    "quantity balance. Contact an administrator."
                 ),
             )
 
-    handover = InventoryHandover(
-        allocation_id=allocation.id,
-        inventory_item_id=item.id,
-        recorded_by=current_user.id,
-        handover_type=payload.handover_type,
-        quantity=payload.quantity,
-        condition=payload.condition,
-        notes=payload.notes,
-        handed_over_at=datetime.now(timezone.utc),
-    )
+        if allocation_outstanding > global_outstanding:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Inventory allocation balances are inconsistent. "
+                    "Contact an administrator."
+                ),
+            )
 
-    db.add(handover)
+        if global_outstanding > item.quantity:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Outstanding inventory exceeds recorded stock. "
+                    "Contact an administrator."
+                ),
+            )
 
-    return commit_and_refresh(db, handover)
+        if payload.handover_type == "check_in":
+            available_quantity = item.quantity - global_outstanding
+
+            if payload.quantity > available_quantity:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Insufficient inventory. Available quantity: "
+                        f"{available_quantity}."
+                    ),
+                )
+
+        elif payload.handover_type == "check_out":
+            if payload.quantity > allocation_outstanding:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Return quantity exceeds the outstanding quantity "
+                        f"issued to this allocation: {allocation_outstanding}."
+                    ),
+                )
+
+        handover = InventoryHandover(
+            allocation_id=allocation.id,
+            inventory_item_id=item.id,
+            recorded_by=current_user.id,
+            handover_type=payload.handover_type,
+            quantity=payload.quantity,
+            condition=payload.condition,
+            notes=payload.notes,
+            handed_over_at=datetime.now(timezone.utc),
+        )
+
+        db.add(handover)
+        db.flush()
+        db.commit()
+        db.refresh(handover)
+
+        return handover
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The handover conflicts with existing inventory data.",
+        ) from exc
+
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to create the inventory handover.",
+        ) from exc
 
 
 @router.get(
@@ -339,12 +449,11 @@ def create_inventory_item(
     ),
 ):
     asset_tag = payload.asset_tag.strip()
-    normalized_tag = asset_tag.lower()
 
     duplicate = (
         db.query(InventoryItem)
         .filter(
-            func.lower(InventoryItem.asset_tag) == normalized_tag
+            func.lower(InventoryItem.asset_tag) == asset_tag.lower()
         )
         .first()
     )
@@ -363,7 +472,7 @@ def create_inventory_item(
         category=payload.category.strip(),
         quantity=payload.quantity,
         room_id=payload.room_id,
-        notes=payload.notes,
+        notes=payload.notes.strip() or None if payload.notes else None,
     )
 
     db.add(item)
@@ -377,7 +486,7 @@ def create_inventory_item(
 )
 def list_inventory_items(
     room_id: uuid.UUID | None = Query(default=None),
-    category: str | None = Query(default=None),
+    category: str | None = Query(default=None, min_length=1, max_length=100),
     search: str | None = Query(default=None, min_length=1, max_length=150),
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
@@ -440,50 +549,92 @@ def update_inventory_item(
         require_roles(*MANAGEMENT_ROLES)
     ),
 ):
-    item = get_item_or_404(
-        db,
-        item_id,
-        lock=True,
-    )
-
-    update_data = payload.model_dump(exclude_unset=True)
-
-    # Required database columns cannot be explicitly set to NULL.
-    for field in ("item_name", "category", "quantity"):
-        if field in update_data and update_data[field] is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"{field} cannot be null.",
-            )
-
-    if "quantity" in update_data:
-        outstanding = get_outstanding_quantity(
+    try:
+        item = get_item_or_404(
             db,
-            item.id,
+            item_id,
+            lock=True,
         )
 
-        if update_data["quantity"] < outstanding:
+        update_data = payload.model_dump(exclude_unset=True)
+
+        if not update_data:
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Quantity cannot be lower than the "
-                    f"{outstanding} units currently issued to residents."
-                ),
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="At least one field must be provided for an update.",
             )
 
-    if "room_id" in update_data:
-        validate_room(db, update_data["room_id"])
+        for field in ("item_name", "category", "quantity"):
+            if field in update_data and update_data[field] is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"{field} cannot be null.",
+                )
 
-    for field, value in update_data.items():
-        if field in {"item_name", "category"} and value is not None:
-            value = value.strip()
+        if "quantity" in update_data:
+            outstanding = get_outstanding_quantity(
+                db,
+                item.id,
+            )
 
-        if field == "notes" and value is not None:
-            value = value.strip() or None
+            if outstanding < 0 or outstanding > item.quantity:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "Inventory handover history contains an inconsistent "
+                        "quantity balance. Contact an administrator."
+                    ),
+                )
 
-        setattr(item, field, value)
+            if update_data["quantity"] < outstanding:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Quantity cannot be lower than the "
+                        f"{outstanding} units currently issued to residents."
+                    ),
+                )
 
-    return commit_and_refresh(db, item)
+        if "room_id" in update_data:
+            validate_room(db, update_data["room_id"])
+
+        for field, value in update_data.items():
+            if field in {"item_name", "category"} and value is not None:
+                value = value.strip()
+
+                if not value:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"{field} cannot be empty.",
+                    )
+
+            if field == "notes" and value is not None:
+                value = value.strip() or None
+
+            setattr(item, field, value)
+
+        db.commit()
+        db.refresh(item)
+
+        return item
+
+    except HTTPException:
+        db.rollback()
+        raise
+
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The inventory update conflicts with existing data.",
+        ) from exc
+
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Unable to update the inventory item.",
+        ) from exc
 
 
 @router.delete(
@@ -497,31 +648,38 @@ def delete_inventory_item(
         require_roles(UserRole.ADMIN)
     ),
 ):
-    item = get_item_or_404(
-        db,
-        item_id,
-        lock=True,
-    )
-
-    handover_exists = (
-        db.query(InventoryHandover.id)
-        .filter(
-            InventoryHandover.inventory_item_id == item.id
-        )
-        .first()
-    )
-
-    if handover_exists is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "This inventory item has handover history and cannot be deleted."
-            ),
-        )
-
     try:
+        item = get_item_or_404(
+            db,
+            item_id,
+            lock=True,
+        )
+
+        handover_exists = (
+            db.query(InventoryHandover.id)
+            .filter(
+                InventoryHandover.inventory_item_id == item.id
+            )
+            .first()
+        )
+
+        if handover_exists is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "This inventory item has handover history "
+                    "and cannot be deleted."
+                ),
+            )
+
         db.delete(item)
         db.commit()
+
+        return None
+
+    except HTTPException:
+        db.rollback()
+        raise
 
     except SQLAlchemyError as exc:
         db.rollback()
@@ -529,5 +687,3 @@ def delete_inventory_item(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Unable to delete the inventory item.",
         ) from exc
-
-    return None

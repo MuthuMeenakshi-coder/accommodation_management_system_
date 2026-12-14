@@ -25,4 +25,7 @@ class OccupancyForecastResponse(APIBaseSchema):
     peak_projected_demand: int = Field(ge=0)
     peak_occupancy_percentage: Decimal = Field(ge=0)
     maximum_shortage: int = Field(ge=0)
+    ai_mode: str = "deterministic"
+    model_used: str | None = None
+    ai_summary: str | None = None
     daily_forecasts: list[DailyOccupancyForecastResponse]

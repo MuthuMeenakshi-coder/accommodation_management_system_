@@ -1,4 +1,5 @@
 
+from datetime import date
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -10,10 +11,12 @@ from app.api.dependencies import get_current_user, require_roles
 from app.database.session import get_db
 from app.models.allocation import Allocation
 from app.models.bed import Bed
-from app.models.enums import AllocationStatus, BedStatus, UserRole
+from app.models.enums import AllocationStatus, BedStatus, Gender, RoomStatus, UserRole
+from app.models.floor import Floor
 from app.models.room import Room
 from app.models.user import User
 from app.schemas.bed import BedCreate, BedResponse, BedUpdate
+from app.services.availability_service import find_available_beds
 
 
 router = APIRouter(prefix="/beds", tags=["Beds"])
@@ -49,6 +52,15 @@ def create_bed(
             },
         )
 
+    if room.status == RoomStatus.INACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "ROOM_INACTIVE",
+                "message": "Cannot add a bed to an inactive room.",
+            },
+        )
+
     existing_bed = db.scalar(
         select(Bed).where(
             Bed.room_id == bed_data.room_id,
@@ -80,13 +92,13 @@ def create_bed(
             },
         )
 
-    if bed_data.status == BedStatus.OCCUPIED:
+    if bed_data.status in (BedStatus.OCCUPIED, BedStatus.RESERVED):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={
                 "code": "INVALID_INITIAL_BED_STATUS",
                 "message": (
-                    "A new bed cannot be marked occupied without "
+                    "A new bed cannot be marked occupied or reserved without "
                     "an allocation."
                 ),
             },
@@ -123,6 +135,8 @@ def create_bed(
 
 @router.get("", response_model=list[BedResponse])
 def list_beds(
+    building_id: UUID | None = Query(default=None),
+    floor_id: UUID | None = Query(default=None),
     room_id: UUID | None = Query(default=None),
     bed_status: BedStatus | None = Query(default=None, alias="status"),
     skip: int = Query(default=0, ge=0),
@@ -131,6 +145,15 @@ def list_beds(
     current_user: User = Depends(get_current_user),
 ):
     query = select(Bed)
+
+    if building_id is not None or floor_id is not None:
+        query = query.join(Room, Bed.room_id == Room.id)
+        if floor_id is not None:
+            query = query.where(Room.floor_id == floor_id)
+        if building_id is not None:
+            query = query.join(Floor, Room.floor_id == Floor.id).where(
+                Floor.building_id == building_id
+            )
 
     if room_id is not None:
         query = query.where(Bed.room_id == room_id)
@@ -145,6 +168,59 @@ def list_beds(
     )
 
     return list(db.scalars(query).all())
+
+
+@router.get(
+    "/available",
+    response_model=list[BedResponse],
+)
+def list_available_beds(
+    start_date: date = Query(default=None),
+    end_date: date | None = Query(default=None),
+    gender: Gender | None = Query(default=None),
+    room_type: str | None = Query(default=None, min_length=1, max_length=50),
+    building_id: UUID | None = Query(default=None),
+    floor_id: UUID | None = Query(default=None),
+    room_id: UUID | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Search beds that are allocatable for the requested date window."""
+
+    if start_date is None:
+        start_date = date.today()
+
+    if end_date is not None and end_date < start_date:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_AVAILABILITY_DATE_RANGE",
+                "message": (
+                    "Availability end date cannot be before "
+                    "the start date."
+                ),
+            },
+        )
+
+    gender_value = getattr(
+        gender,
+        "value",
+        gender,
+    )
+
+    return find_available_beds(
+        db,
+        start_date=start_date,
+        end_date=end_date,
+        gender=gender_value,
+        gender_must_be_mixed=(gender == Gender.OTHER or gender == Gender.PREFER_NOT_TO_SAY),
+        room_type=room_type,
+        building_id=building_id,
+        floor_id=floor_id,
+        room_id=room_id,
+        limit=limit,
+    )
 
 
 @router.get("/{bed_id}", response_model=BedResponse)
@@ -239,25 +315,25 @@ def update_bed(
                 },
             )
 
-        if new_status == BedStatus.OCCUPIED and not active_allocations:
+        if new_status in (BedStatus.OCCUPIED, BedStatus.RESERVED) and not active_allocations:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
                     "code": "BED_REQUIRES_ALLOCATION",
                     "message": (
-                        "A bed can only be marked occupied when "
+                        "A bed can only be marked occupied or reserved when "
                         "an active or reserved allocation exists."
                     ),
                 },
             )
 
-        if new_status == BedStatus.MAINTENANCE and active_allocations:
+        if new_status in (BedStatus.UNDER_MAINTENANCE, BedStatus.INACTIVE) and active_allocations:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
                     "code": "BED_HAS_ALLOCATIONS",
                     "message": (
-                        "Cannot place a bed under maintenance while "
+                        "Cannot place a bed under maintenance or inactive while "
                         "active or reserved allocations exist."
                     ),
                 },

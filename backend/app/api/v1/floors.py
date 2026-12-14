@@ -141,11 +141,20 @@ def update_floor(
             },
         )
 
+    if not floor.building.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "BUILDING_INACTIVE",
+                "message": "Cannot modify a floor in an inactive building.",
+            },
+        )
+
     updates = floor_data.model_dump(exclude_unset=True)
 
     if not updates:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail={
                 "code": "EMPTY_FLOOR_UPDATE",
                 "message": "At least one field must be provided.",

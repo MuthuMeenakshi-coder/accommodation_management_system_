@@ -134,3 +134,12 @@ class MaintenanceRequest(Base):
         "User",
         foreign_keys=[assigned_to],
     )
+
+    @property
+    def reporter_name(self) -> str | None:
+        return self.reporter.full_name if self.reporter is not None else None
+
+    @property
+    def reporter_email(self) -> str | None:
+        return self.reporter.email if self.reporter is not None else None
+

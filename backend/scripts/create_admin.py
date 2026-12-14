@@ -1,6 +1,9 @@
 
 import getpass
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -46,6 +49,17 @@ def main() -> None:
 
     try:
         with SessionLocal() as db:
+            existing_admin = db.scalar(
+                select(User).where(User.role == UserRole.ADMIN)
+            )
+
+            if existing_admin:
+                print(
+                    f"A primary Admin account already exists ({existing_admin.email})."
+                )
+                print("Only one primary Admin account is allowed.")
+                sys.exit(1)
+
             existing_user = db.scalar(
                 select(User).where(
                     func.lower(User.email) == email

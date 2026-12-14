@@ -245,6 +245,23 @@ def create_rent_statement(
             detail="The billing period is after the allocation end date.",
         )
 
+    overlapping_statement = (
+        db.query(RentStatement.id)
+        .filter(
+            RentStatement.allocation_id == allocation.id,
+            RentStatement.status != StatementStatus.CANCELLED,
+            RentStatement.billing_period_start <= payload.billing_period_end,
+            RentStatement.billing_period_end >= payload.billing_period_start,
+        )
+        .first()
+    )
+
+    if overlapping_statement is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An overlapping rent statement already exists for this allocation and period.",
+        )
+
     total_days, charged_days, amount_due = calculate_rent(
         allocation=allocation,
         period_start=payload.billing_period_start,
@@ -262,6 +279,8 @@ def create_rent_statement(
         charged_days=charged_days,
         amount_due=amount_due,
         status=StatementStatus.DRAFT,
+        created_by=current_user.id,
+        updated_by=current_user.id,
     )
 
     db.add(statement)
@@ -387,6 +406,7 @@ def generate_rent_statement(
 
     statement.status = StatementStatus.GENERATED
     statement.generated_at = datetime.now(timezone.utc)
+    statement.updated_by = current_user.id
 
     return commit_and_refresh(db, statement)
 
@@ -423,6 +443,7 @@ def mark_rent_statement_paid(
 
     statement.status = StatementStatus.PAID
     statement.paid_at = datetime.now(timezone.utc)
+    statement.updated_by = current_user.id
 
     return commit_and_refresh(db, statement)
 
@@ -461,5 +482,6 @@ def cancel_rent_statement(
         )
 
     statement.status = StatementStatus.CANCELLED
+    statement.updated_by = current_user.id
 
     return commit_and_refresh(db, statement)

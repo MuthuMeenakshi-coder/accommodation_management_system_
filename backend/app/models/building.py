@@ -2,7 +2,15 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Index,
+    String,
+    Text,
+    func,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -39,6 +47,13 @@ class Building(Base):
         nullable=True,
     )
 
+    gender_policy: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="mixed",
+        server_default="mixed",
+    )
+
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -64,4 +79,16 @@ class Building(Base):
         back_populates="building",
         cascade="all, delete-orphan",
         passive_deletes=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "gender_policy IN ('male', 'female', 'mixed')",
+            name="ck_building_valid_gender_policy",
+        ),
+        Index(
+            "uq_buildings_code_lower",
+            func.lower(code),
+            unique=True,
+        ),
     )

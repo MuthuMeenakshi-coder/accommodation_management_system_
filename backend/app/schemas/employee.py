@@ -37,8 +37,10 @@ class EmployeeCreate(APIBaseSchema):
 
 
 class EmployeeUpdate(APIBaseSchema):
+    user_id: uuid.UUID | None = None
     first_name: str | None = Field(default=None, min_length=1, max_length=100)
     last_name: str | None = Field(default=None, max_length=100)
+    email: EmailStr | None = None
     phone_number: str | None = Field(default=None, max_length=20)
     department: str | None = Field(default=None, min_length=2, max_length=100)
     nationality: str | None = Field(default=None, min_length=2, max_length=100)
