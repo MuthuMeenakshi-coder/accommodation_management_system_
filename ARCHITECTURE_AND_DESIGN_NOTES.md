@@ -48,8 +48,4 @@ Nectarit uses a three-tier containerized architecture designed for clear separat
 
 - **Interactive API Docs:** OpenAPI 3 specification served live at `/docs` (Swagger UI) and `/redoc` (ReDoc), with grouped tags and bearer-auth metadata configured in [`backend/app/main.py`](backend/app/main.py).
 - **Consistent Errors:** Domain errors return structured HTTP codes (`401`, `403`, `404`, `409`, `422`) with machine-readable `detail.code` + `detail.message` payloads.
-- **CI/CD Automation:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push/PR:
-  1. `backend-tests`: PostgreSQL 16 service -> `alembic upgrade head` -> `python -m pytest -q`.
-  2. `frontend-lint-and-build`: Node 20 -> `npm ci` -> `npm run lint` (`oxlint`) -> `npm run build` (`tsc -b && vite build`).
-  3. `docker-compose-validate`: validates `docker compose config` and builds both production images.
 - **Zero Hardcoded Secrets:** `.env` (gitignored) injects DB passwords, JWT secrets, initial seeded credentials (`SEED_ADMIN_*`, `SEED_MANAGER_PASSWORD`, `SEED_RESIDENT_PASSWORD`), and AI API keys.

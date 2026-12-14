@@ -494,12 +494,7 @@ See [`ARCHITECTURE_AND_DESIGN_NOTES.md`](ARCHITECTURE_AND_DESIGN_NOTES.md) for c
 
 ---
 
-## Automated Testing & CI Pipeline
-
-Continuous Integration ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs automatically on every push and pull request across three stages:
-1. **`backend-tests`**: PostgreSQL 16 service -> `alembic upgrade head` -> `python -m pytest -q`
-2. **`frontend-lint-and-build`**: Node 20 -> `npm ci` -> `npm run lint` (`oxlint`) -> `npm run build` (`tsc -b && vite build`)
-3. **`docker-compose-validate`**: validates `docker compose config` and builds the `backend` & `frontend` images.
+## Automated Testing
 
 Run tests and builds locally:
 
