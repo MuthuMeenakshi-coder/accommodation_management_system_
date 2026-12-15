@@ -324,14 +324,15 @@ Open `.env` and update **these required lines** before starting Docker:
 # Database password (pick any strong password)
 POSTGRES_PASSWORD=StrongDbPassword#2026
 
-# Must be at least 64 characters long
-JWT_SECRET_KEY=replace-this-with-a-random-string-that-is-at-least-64-characters-long-123456
+# Must be at least 64 characters long — generate one with:
+#   python -c "import secrets; print(secrets.token_urlsafe(64))"
+JWT_SECRET_KEY=<paste generated key here>
 
 # Initial login accounts created automatically on first startup (RUN_SEED=true)
-SEED_ADMIN_EMAIL=admin@example.com
-SEED_ADMIN_PASSWORD=StrongAdminPass#2026
-SEED_MANAGER_PASSWORD=StrongManagerPass#2026
-SEED_RESIDENT_PASSWORD=StrongResidentPass#2026
+SEED_ADMIN_EMAIL=admin@accommo.io
+SEED_ADMIN_PASSWORD=Admin@Accommo2026!
+SEED_MANAGER_PASSWORD=Manager@Accommo2026!
+SEED_RESIDENT_PASSWORD=Resident@Accommo2026!
 
 # Optional: enable external Gemini or OpenAI LLM (leave blank to use built-in deterministic AI)
 AI_PROVIDER=auto
@@ -445,18 +446,18 @@ If you used the example `.env` values from **Step 2** (`SEED_USER_DOMAIN=accommo
 
 > [!IMPORTANT]
 > **The Admin email is whatever you set as `SEED_ADMIN_EMAIL` in your `.env` file.**
-> Using the example values from Step 2, it is `admin@example.com`.
-> Manager and resident emails use the domain set in `SEED_USER_DOMAIN` (default: `accommo.io`), e.g. `manager1@accommo.io`, `resident1@accommo.io`.
-> **These accounts and passwords do not exist until `docker compose up` runs for the first time** — they are created from your `.env` values during the seed step.
+> If you copied `.env.example` without changes, it is `admin@accommo.io`.
+> Manager and resident emails use the domain in `SEED_USER_DOMAIN` (default: `accommo.io`).
+> **These accounts do not exist until `docker compose up` runs for the first time** — they are created from your `.env` values during the seed step.
 
-| Role | Email | Example `.env` Password | Profile & Best Demo Use Case |
+| Role | Email | Password (`.env.example` defaults) | Profile & Best Demo Use Case |
 | --- | --- | --- | --- |
-| **Admin** *(1 primary)* | `admin@example.com` *(from `SEED_ADMIN_EMAIL`)* | `StrongAdminPass#2026` *(from `SEED_ADMIN_PASSWORD`)* | Full admin access: Users, Bulk Excel Import, Property setup, Finance **Mark Paid** |
-| **Accommodation Manager** *(3 accounts)* | `manager1@accommo.io` *(also `manager2@accommo.io`, `manager3@accommo.io`)* | `StrongManagerPass#2026` *(from `SEED_MANAGER_PASSWORD`)* | Arjun Nair (`manager1`) — AI Search, Bed Recommender, Forecast, Allocations, Maintenance triage |
-| **Resident (Active Stay)** | `resident1@accommo.io` | `StrongResidentPass#2026` *(from `SEED_RESIDENT_PASSWORD`)* | Rahul Sharma (`EMP-0001`, Engineering) — active room allocation, **My Room QR**, rent statements |
-| **Resident (Female Active)** | `resident2@accommo.io` | `StrongResidentPass#2026` | Priya Verma (`EMP-0002`, Engineering) — active stay & personal statements |
-| **Resident (Reserved)** | `resident4@accommo.io` | `StrongResidentPass#2026` | Karthik Suresh (`EMP-0004`, Operations) — reserved booking ready for Manager **Check-in** demo |
-| **Resident / Employee (Unallocated)** | `employee1@accommo.io` *(also `resident7@accommo.io`, `resident8@accommo.io`)* | `StrongResidentPass#2026` | Meera Iyer (`EMP-0009`, Engineering) — no current bed, ideal for **AI Bed Recommendation** & new allocation demo |
+| **Admin** *(1 primary)* | `admin@accommo.io` | `Admin@Accommo2026!` | Full admin access: Users, Bulk Excel Import, Property setup, Finance **Mark Paid** |
+| **Accommodation Manager** *(3 accounts)* | `manager1@accommo.io` *(also `manager2@`, `manager3@`)* | `Manager@Accommo2026!` | Arjun Nair (`manager1`) — AI Search, Bed Recommender, Forecast, Allocations, Maintenance triage |
+| **Resident (Active Stay)** | `resident1@accommo.io` | `Resident@Accommo2026!` | Rahul Sharma (`EMP-0001`, Engineering) — active room allocation, **My Room QR**, rent statements |
+| **Resident (Female Active)** | `resident2@accommo.io` | `Resident@Accommo2026!` | Priya Verma (`EMP-0002`, Engineering) — active stay & personal statements |
+| **Resident (Reserved)** | `resident4@accommo.io` | `Resident@Accommo2026!` | Karthik Suresh (`EMP-0004`, Operations) — reserved booking ready for Manager **Check-in** demo |
+| **Resident / Employee (Unallocated)** | `employee1@accommo.io` *(also `resident7@`, `resident8@`)* | `Resident@Accommo2026!` | Meera Iyer (`EMP-0009`, Engineering) — no current bed, ideal for **AI Bed Recommendation** & new allocation demo |
 
 *(Additional seeded residents: `resident3@accommo.io`, `resident5@accommo.io`, `resident6@accommo.io` — all share `SEED_RESIDENT_PASSWORD`.)*
 
