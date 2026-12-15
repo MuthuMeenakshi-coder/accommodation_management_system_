@@ -2,8 +2,9 @@ name: accommodationmgmt
 
 services:
   db:
-    image: postgres:16-alpine
+    image: docker.io/library/postgres:16-alpine
     container_name: accommodation_db
+    pull_policy: missing
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER}

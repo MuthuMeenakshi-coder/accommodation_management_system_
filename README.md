@@ -292,6 +292,11 @@ erDiagram
 ### Prerequisites
 - **Docker Desktop** (or Docker Engine + Docker Compose v2) running on your machine.
 - **Ports `5173`, `8000`, and `5432`** free on `localhost`.
+- **Docker Hub account** (free) — log in once to avoid pull rate limits:
+  ```bash
+  docker login
+  ```
+  > Without login, Docker Hub limits anonymous pulls to 100 per 6 hours per IP. If you see `Error response from daemon: No such image`, this is why — log in and re-run `docker compose up -d --build`.
 
 ---
 
