@@ -309,6 +309,15 @@ Copy the template file:
 cp .env.example .env
 ```
 
+**Generate a secure JWT secret key** (must be at least 64 characters):
+
+```bash
+# Python (works on any OS where Python is installed)
+python -c "import secrets; print(secrets.token_urlsafe(64))"
+```
+
+Copy the printed output and paste it as the value for `JWT_SECRET_KEY` below.
+
 Open `.env` and update **these required lines** before starting Docker:
 
 ```env
@@ -433,6 +442,12 @@ If `make` is installed, shortcuts exist in `Makefile`: `make up`, `make down`, `
 ### Ready-to-Use Seeded Login Accounts (Using Step 2 `.env` Example Values)
 
 If you used the example `.env` values from **Step 2** (`SEED_USER_DOMAIN=accommo.io`), you can immediately sign in at `http://localhost:5173` with:
+
+> [!IMPORTANT]
+> **The Admin email is whatever you set as `SEED_ADMIN_EMAIL` in your `.env` file.**
+> Using the example values from Step 2, it is `admin@example.com`.
+> Manager and resident emails use the domain set in `SEED_USER_DOMAIN` (default: `accommo.io`), e.g. `manager1@accommo.io`, `resident1@accommo.io`.
+> **These accounts and passwords do not exist until `docker compose up` runs for the first time** — they are created from your `.env` values during the seed step.
 
 | Role | Email | Example `.env` Password | Profile & Best Demo Use Case |
 | --- | --- | --- | --- |
