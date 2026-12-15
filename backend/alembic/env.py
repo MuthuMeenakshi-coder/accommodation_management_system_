@@ -1,7 +1,9 @@
 from logging.config import fileConfig
 
+import psycopg
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import pool
+from sqlalchemy.engine import create_engine
 
 from app.core.config import settings
 from app.database.session import Base
@@ -36,11 +38,12 @@ def run_migrations_offline() -> None:
 def run_migrations_online() -> None:
     """Run migrations using a live database connection."""
 
-    connectable = engine_from_config(
-        {
-            "sqlalchemy.url": settings.DATABASE_URL,
-        },
-        prefix="sqlalchemy.",
+    def _make_connection():
+        return psycopg.connect(**settings.DATABASE_CONNECT_ARGS)
+
+    connectable = create_engine(
+        "postgresql+psycopg://",
+        creator=_make_connection,
         poolclass=pool.NullPool,
     )
 

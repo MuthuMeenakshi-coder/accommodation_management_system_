@@ -39,13 +39,29 @@ class Settings(BaseSettings):
 
     @property
     def DATABASE_URL(self) -> str:
+        from urllib.parse import quote
+        password = quote(self.POSTGRES_PASSWORD.get_secret_value(), safe="")
         return (
             f"postgresql+psycopg://{self.POSTGRES_USER}:"
-            f"{self.POSTGRES_PASSWORD.get_secret_value()}@"
+            f"{password}@"
             f"{self.POSTGRES_HOST}:"
             f"{self.POSTGRES_PORT}/"
             f"{self.POSTGRES_DB}"
         )
+
+    @property
+    def DATABASE_CONNECT_ARGS(self) -> dict:
+        """
+        Return psycopg connect kwargs directly — avoids URL-parsing issues
+        with passwords that contain special characters like '@'.
+        """
+        return {
+            "host": self.POSTGRES_HOST,
+            "port": self.POSTGRES_PORT,
+            "dbname": self.POSTGRES_DB,
+            "user": self.POSTGRES_USER,
+            "password": self.POSTGRES_PASSWORD.get_secret_value(),
+        }
 
     model_config = SettingsConfigDict(
         env_file=".env",
