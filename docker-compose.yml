@@ -1,3 +1,4 @@
+name: accommodation
 
 services:
   db:
